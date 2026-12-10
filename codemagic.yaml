@@ -1,25 +1,187 @@
 
 workflows:
-  macos-native:
-    name: Native macOS Build
+  beat-personal-macos:
+    name: My Beat - macOS Personal Build
     max_build_duration: 120
     instance_type: mac_mini_m2
 
     environment:
       xcode: latest
 
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+
     scripts:
-      - name: Build macOS application
+      - name: Prepare source code
         script: |
-          xcodebuild \
-            -project "MyApp.xcodeproj" \
-            -scheme "MyApp" \
-            -configuration Release \
-            -destination 'generic/platform=macOS' \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+          set -e
+          echo "Preparing Beat source code"
+
+          if [ -f .gitmodules ]; then
+            git submodule update --init --recursive
+          fi
+
+          echo "Repository contents:"
+          ls -la
+
+      - name: Find Xcode workspace and scheme
+        script: |
+          set -e
+
+          WORKSPACE=$(find . -maxdepth 3 \
+            -name "*.xcworkspace" \
+            -not -path "*/Pods/*" \
+            | head -n 1)
+
+          PROJECT=$(find . -maxdepth 3 \
+            -name "*.xcodeproj" \
+            -not -path "*/Pods/*" \
+            | head -n 1)
+
+          if [ -n "$WORKSPACE" ]; then
+            echo "Using workspace: $WORKSPACE"
+            xcodebuild -list -json -workspace "$WORKSPACE" \
+              > /tmp/beat-xcode-list.json
+            BUILD_TYPE="workspace"
+            BUILD_PATH="$WORKSPACE"
+          elif [ -n "$PROJECT" ]; then
+            echo "Using project: $PROJECT"
+            xcodebuild -list -json -project "$PROJECT" \
+              > /tmp/beat-xcode-list.json
+            BUILD_TYPE="project"
+            BUILD_PATH="$PROJECT"
+          else
+            echo "ERROR: No Xcode workspace or project found."
+            exit 1
+          fi
+
+          echo "Available Xcode schemes:"
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/beat-xcode-list.json"))
+          for v in d.values():
+              if isinstance(v, dict):
+                  for s in v.get("schemes", []):
+                      print(s)
+          '
+
+          SCHEME="${BEAT_SCHEME:-}"
+
+          if [ -z "$SCHEME" ]; then
+            SCHEME=$(python3 -c '
+          import json, sys
+          d = json.load(open("/tmp/beat-xcode-list.json"))
+          schemes = []
+          for v in d.values():
+              if isinstance(v, dict):
+                  schemes.extend(v.get("schemes", []))
+          candidates = [
+              s for s in schemes
+              if "ios" not in s.lower()
+              and ("macos" in s.lower()
+                   or "mac os" in s.lower()
+                   or "app store" in s.lower())
+          ]
+          if len(candidates) == 1:
+              print(candidates[0])
+          elif len(schemes) == 1:
+              print(schemes[0])
+          else:
+              print("ERROR", file=sys.stderr)
+              print("Set BEAT_SCHEME to the correct macOS scheme.",
+                    file=sys.stderr)
+              sys.exit(1)
+          ')
+          fi
+
+          if [ -z "$SCHEME" ]; then
+            echo "ERROR: Could not identify the macOS scheme."
+            exit 1
+          fi
+
+          echo "Selected scheme: $SCHEME"
+
+          {
+            echo "BUILD_TYPE=$BUILD_TYPE"
+            echo "BUILD_PATH=$BUILD_PATH"
+            echo "BUILD_SCHEME=$SCHEME"
+          } >> "$CM_ENV"
+
+      - name: Resolve dependencies and build Beat
+        script: |
+          set -e
+
+          echo "Resolving Xcode dependencies"
+
+          if [ "$BUILD_TYPE" = "workspace" ]; then
+            xcodebuild -resolvePackageDependencies \
+              -workspace "$BUILD_PATH" \
+              -scheme "$BUILD_SCHEME"
+          else
+            xcodebuild -resolvePackageDependencies \
+              -project "$BUILD_PATH" \
+              -scheme "$BUILD_SCHEME"
+          fi
+
+          echo "Building Beat for macOS"
+
+          if [ "$BUILD_TYPE" = "workspace" ]; then
+            xcodebuild \
+              -workspace "$BUILD_PATH" \
+              -scheme "$BUILD_SCHEME" \
+              -configuration Release \
+              -destination 'generic/platform=macOS' \
+              -derivedDataPath "$CM_BUILD_DIR/DerivedData" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build
+          else
+            xcodebuild \
+              -project "$BUILD_PATH" \
+              -scheme "$BUILD_SCHEME" \
+              -configuration Release \
+              -destination 'generic/platform=macOS' \
+              -derivedDataPath "$CM_BUILD_DIR/DerivedData" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build
+          fi
+
+      - name: Package Beat application
+        script: |
+          set -e
+
+          APP_DIR="$CM_BUILD_DIR/DerivedData/Build/Products/Release"
+
+          echo "Looking for built macOS applications"
+
+          find "$APP_DIR" -maxdepth 2 -name "*.app" -print
+
+          APP=$(find "$APP_DIR" -maxdepth 2 \
+            -name "*.app" -type d | head -n 1)
+
+          if [ -z "$APP" ]; then
+            echo "ERROR: No .app file was generated."
+            exit 1
+          fi
+
+          mkdir -p "$CM_BUILD_DIR/output"
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$APP" \
+            "$CM_BUILD_DIR/output/Beat-macOS.zip"
+
+          echo "Successfully packaged:"
+          ls -lh "$CM_BUILD_DIR/output/Beat-macOS.zip"
 
     artifacts:
-      - build/DerivedData/Build/Products/Release/*.app
+      - output/Beat-macOS.zip
+      - DerivedData/Build/Products/Release/*.app
       - /tmp/xcodebuild_logs/*.log
