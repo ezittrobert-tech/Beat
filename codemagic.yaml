@@ -1,0 +1,25 @@
+
+workflows:
+  macos-native:
+    name: Native macOS Build
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+
+    environment:
+      xcode: latest
+
+    scripts:
+      - name: Build macOS application
+        script: |
+          xcodebuild \
+            -project "MyApp.xcodeproj" \
+            -scheme "MyApp" \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+    artifacts:
+      - build/DerivedData/Build/Products/Release/*.app
+      - /tmp/xcodebuild_logs/*.log
