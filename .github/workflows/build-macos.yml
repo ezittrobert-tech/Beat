@@ -1,34 +1,90 @@
+
 name: Build Beat macOS
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-15
+    timeout-minutes: 60
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Display build environment
+        run: |
+          echo "=== macOS ==="
+          sw_vers
+
+          echo "=== Xcode ==="
+          xcodebuild -version
+
+          echo "=== Architecture ==="
+          uname -m
+
+          echo "=== Available disk space ==="
+          df -h /
+
+      - name: Clean previous build data
+        run: |
+          rm -rf build
+          mkdir -p build
+
       - name: Build Beat.app (Universal & Unsigned)
         run: |
-          xcodebuild -workspace Beat.xcworkspace \
+          set -o pipefail
+
+          xcodebuild \
+            -workspace Beat.xcworkspace \
             -scheme "Beat App Store" \
             -configuration Release \
+            -destination 'generic/platform=macOS' \
             -derivedDataPath build \
+            -jobs 4 \
             ARCHS="arm64 x86_64" \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO \
+            -showBuildTimingSummary \
+            build
+
+      - name: Verify application
+        run: |
+          APP="build/Build/Products/Release/Beat.app"
+
+          if [ ! -d "$APP" ]; then
+            echo "ERROR: Beat.app was not generated"
+            exit 1
+          fi
+
+          echo "=== Application architectures ==="
+          find "$APP/Contents/MacOS" -type f -maxdepth 1 \
+            -exec file {} \;
+
+          echo "=== Main executable architectures ==="
+          EXECUTABLE=$(/usr/libexec/PlistBuddy \
+            -c "Print CFBundleExecutable" \
+            "$APP/Contents/Info.plist")
+
+          lipo -archs "$APP/Contents/MacOS/$EXECUTABLE"
 
       - name: Package Beat.app
         run: |
           cd build/Build/Products/Release
-          zip -r Beat-macOS.zip Beat.app
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            Beat.app Beat-macOS.zip
 
       - name: Upload Beat.app Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Beat-macOS
+          name: Beat-macOS-Universal
           path: build/Build/Products/Release/Beat-macOS.zip
+          if-no-files-found: error
+          retention-days: 14
